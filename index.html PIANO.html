@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Piano Tracker Inteligente</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #1e1e2e;
+            color: #cdd6f4;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            margin: 0;
+            overflow-x: hidden;
+        }
+        h1 { font-size: 1.5rem; text-align: center; color: #89b4fa; margin-bottom: 5px; }
+        p.subtitle { color: #a6adc8; font-size: 0.9rem; margin-bottom: 20px; text-align: center; }
+        
+        button {
+            background-color: #a6e3a1;
+            color: #11111b;
+            border: none;
+            padding: 15px 30px;
+            font-size: 1.2rem;
+            border-radius: 8px;
+            font-weight: bold;
+            cursor: pointer;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            transition: all 0.2s;
+            margin-bottom: 20px;
+        }
+        button:active { transform: scale(0.95); }
+        button.recording { background-color: #f38ba8; color: white; animation: pulse 2s infinite; }
+        
+        @keyframes pulse {
+            0% { box-shadow: 0 0 0 0 rgba(243, 139, 168, 0.7); }
+            70% { box-shadow: 0 0 0 15px rgba(243, 139, 168, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(243, 139, 168, 0); }
+        }
+
+        .status-bar {
+            background-color: #313244;
+            padding: 15px;
+            border-radius: 8px;
+            width: 95%;
+            max-width: 600px;
+            display: flex;
+            justify-content: space-around;
+            margin-bottom: 20px;
+            font-size: 1.1rem;
+        }
+        .status-item span { color: #f9e2af; font-weight: bold; font-size: 1.3rem; display: block; text-align: center;}
+        
+        canvas {
+            background-color: #fdf6e3;
+            border-radius: 8px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+            width: 95%;
+            max-width: 800px;
+            height: auto;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Piano Tracker Inteligente</h1>
+    <p class="subtitle">Detección con filtro de estabilidad y memoria</p>
+
+    <button id="btnStart">Iniciar Micrófono</button>
+
+    <div class="status-bar">
+        <div class="status-item">Nota Actual: <span id="lblNote">--</span></div>
+        <div class="status-item">Estado: <span id="lblStatus">Esperando...</span></div>
+    </div>
+
+    <canvas id="staff" width="800" height="250"></canvas>
+
+    <script>
+        // --- VARIABLES GLOBALES ---
+        let audioCtx, analyser, microphone;
+        let isRecording = false;
+        
+        const noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        
+        // Memoria del pentagrama
+        let recordedNotes = []; // Guardará objetos: { noteIndex, figureType, isSharp }
+        const MAX_NOTES_ON_SCREEN = 12; // Cuántas notas caben antes de recorrer la pantalla
+
+        // Filtro "Inteligente" (Buffer de votación)
+        let pitchBuffer = [];
+        const BUFFER_SIZE = 8; // Cuántos frames analizamos antes de decidir la nota (filtra la bulla)
+        
+        // Seguimiento de la nota actual (para calcular duración)
+        let activeNote = -1;
+        let activeNoteStartTime = 0;
+
+        // Elementos DOM
+        const btnStart = document.getElementById('btnStart');
+        const lblNote = document.getElementById('lblNote');
+        const lblStatus = document.getElementById('lblStatus');
+        const canvas = document.getElementById('staff');
+        const ctx = canvas.getContext('2d');
+
+        // Dibujar pentagrama vacío al cargar
+        drawStaff();
+
+        // --- INICIAR AUDIO ---
+        btnStart.addEventListener('click', async () => {
+            if (isRecording) return;
+            try {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 4096; // Mayor resolución para mejor precisión en piano
+                
+                microphone = audioCtx.createMediaStreamSource(stream);
+                microphone.connect(analyser);
+                
+                isRecording = true;
+                btnStart.innerText = "Escuchando Piano...";
+                btnStart.classList.add("recording");
+                lblStatus.innerText = "Escuchando";
+                
+                processAudio();
+            } catch (err) {
+                alert("Error con el micrófono: " + err);
+            }
+        });
+
+        // --- ALGORITMO DE DETECCIÓN ---
+        function autoCorrelate(buf, sampleRate) {
+            let rms = 0;
+            for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+            rms = Math.sqrt(rms / buf.length);
+            
+            if (rms < 0.02) return -1; // Puerta de ruido (ignora el silencio absoluto)
+
+            let r1 = 0, r2 = buf.length - 1, thres = 0.2;
+            for (let i = 0; i < buf.length / 2; i++) if (Math.abs(buf[i]) < thres) { r1 = i; break; }
+            for (let i = 1; i < buf.length / 2; i++) if (Math.abs(buf[buf.length - i]) < thres) { r2 = buf.length - i; break; }
+
+            buf = buf.slice(r1, r2);
+            let c = new Array(buf.length).fill(0);
+            for (let i = 0; i < buf.length; i++) {
+                for (let j = 0; j < buf.length - i; j++) c[i] = c[i] + buf[j] * buf[j + i];
+            }
+
+            let d = 0; while (c[d] > c[d + 1]) d++;
+            let maxval = -1, maxpos = -1;
+            for (let i = d; i < buf.length; i++) {
+                if (c[i] > maxval) { maxval = c[i]; maxpos = i; }
+            }
+            let T0 = maxpos;
+
+            let x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1];
+            let a = (x1 + x3 - 2 * x2) / 2;
+            let b = (x3 - x1) / 2;
+            if (a) T0 = T0 - b / (2 * a);
+
+            return sampleRate / T0;
+        }
+
+        // --- PROCESAMIENTO INTELIGENTE (FILTRO) ---
+        function processAudio() {
+            let buf = new Float32Array(analyser.fftSize);
+            analyser.getFloatTimeDomainData(buf);
+            let pitch = autoCorrelate(buf, audioCtx.sampleRate);
+            
+            let detectedMidi = -1;
+            if (pitch !== -1 && pitch > 60 && pitch < 3000) {
+                detectedMidi = Math.round(12 * (Math.log(pitch / 440) / Math.LN2)) + 69;
+            }
+
+            // Añadir al buffer de historial (memoria a corto plazo)
+            pitchBuffer.push(detectedMidi);
+            if (pitchBuffer.length > BUFFER_SIZE) pitchBuffer.shift();
+
+            // Encontrar la nota más repetida en el buffer (Votación)
+            let stableMidi = getMostFrequent(pitchBuffer);
+
+            let now = performance.now();
+
+            // Si hay una nota sonando de forma estable y es diferente a la que estábamos registrando
+            if (stableMidi !== -1 && stableMidi !== activeNote) {
+                // 1. Si ya había una nota, terminarla y guardarla en el pentagrama
+                if (activeNote !== -1) {
+                    saveCompletedNote(activeNote, now - activeNoteStartTime);
+                }
+                
+                // 2. Empezar a registrar la nueva nota
+                activeNote = stableMidi;
+                activeNoteStartTime = now;
+                
+                let octave = Math.floor(activeNote / 12) - 1;
+                lblNote.innerText = noteNames[activeNote % 12] + octave;
+                lblStatus.innerText = "Tocando...";
+            } 
+            // Si hay silencio estable (la mayoría del buffer es -1)
+            else if (stableMidi === -1 && activeNote !== -1) {
+                // Terminar la nota actual, guardarla y reiniciar
+                saveCompletedNote(activeNote, now - activeNoteStartTime);
+                activeNote = -1;
+                lblNote.innerText = "--";
+                lblStatus.innerText = "Silencio";
+            }
+
+            requestAnimationFrame(processAudio);
+        }
+
+        // Función para obtener la nota dominante y filtrar ruido
+        function getMostFrequent(arr) {
+            let counts = {};
+            let maxCount = 0;
+            let maxItem = -1;
+            for (let i = 0; i < arr.length; i++) {
+                let val = arr[i];
+                counts[val] = (counts[val] || 0) + 1;
+                if (counts[val] > maxCount) {
+                    maxCount = counts[val];
+                    maxItem = val;
+                }
+            }
+            // Solo aceptamos la nota si ocupa al menos el 60% del buffer (confianza)
+            if (maxCount >= BUFFER_SIZE * 0.6) return maxItem;
+            return -1;
+        }
+
+        // --- LÓGICA DE TIEMPOS Y FIGURAS ---
+        function saveCompletedNote(midiNote, durationMs) {
+            // Un tempo de 100 BPM significa:
+            // Negra = 600ms. Blanca = 1200ms. Corchea = 300ms. Redonda = 2400ms.
+            
+            // Filtro para ignorar notas extremadamente cortas (probablemente golpes o clics)
+            if (durationMs < 150) return; 
+
+            let figureType = "quarter"; // Por defecto negra
+            if (durationMs < 400) figureType = "eighth";
+            else if (durationMs < 900) figureType = "quarter";
+            else if (durationMs < 1800) figureType = "half";
+            else figureType = "whole";
+
+            const pitchClass = midiNote % 12;
+            const isSharp = [1, 3, 6, 8, 10].includes(pitchClass);
+
+            // Guardar en la memoria permanente
+            recordedNotes.push({
+                midi: midiNote,
+                figure: figureType,
+                sharp: isSharp
+            });
+
+            // Si hay demasiadas notas, borrar la más vieja para que "camine" el pentagrama
+            if (recordedNotes.length > MAX_NOTES_ON_SCREEN) {
+                recordedNotes.shift();
+            }
+
+            // Redibujar todo el pentagrama con las notas guardadas
+            drawStaff();
+        }
+
+        // --- DIBUJO DEL PENTAGRAMA ---
+        function drawStaff() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            const startY = 80;  
+            const spacing = 15; 
+            
+            // 1. Dibujar líneas
+            ctx.strokeStyle = "#555";
+            ctx.lineWidth = 2;
+            for (let i = 0; i < 5; i++) {
+                ctx.beginPath();
+                ctx.moveTo(30, startY + (i * spacing));
+                ctx.lineTo(canvas.width - 30, startY + (i * spacing));
+                ctx.stroke();
+            }
+
+            // 2. Dibujar clave de Sol
+            ctx.font = "50px serif";
+            ctx.fillStyle = "#333";
+            ctx.fillText("𝄞", 40, startY + 45);
+
+            // 3. Dibujar todas las notas guardadas en memoria
+            const startX = 130; // Donde empieza a escribir
+            const gapX = 55;    // Espacio horizontal entre notas
+
+            for (let i = 0; i < recordedNotes.length; i++) {
+                let noteData = recordedNotes[i];
+                let noteX = startX + (i * gapX);
+                
+                // Calcular posición Y diatónica
+                const octave = Math.floor(noteData.midi / 12) - 1;
+                const diatonicMap = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
+                let diatonicStep = diatonicMap[noteData.midi % 12] + (octave - 4) * 7;
+                
+                const stepHeight = spacing / 2;
+                const baseY = startY + (4 * spacing) + stepHeight; 
+                const noteY = baseY - ((diatonicStep - 1) * stepHeight);
+
+                // Líneas adicionales (Ledger lines)
+                ctx.strokeStyle = "#000";
+                if (noteY > startY + (4 * spacing)) {
+                    for (let y = startY + 5 * spacing; y <= noteY + 5; y += spacing) {
+                        ctx.beginPath(); ctx.moveTo(noteX - 18, y); ctx.lineTo(noteX + 18, y); ctx.stroke();
+                    }
+                } else if (noteY < startY) {
+                    for (let y = startY - spacing; y >= noteY - 5; y -= spacing) {
+                        ctx.beginPath(); ctx.moveTo(noteX - 18, y); ctx.lineTo(noteX + 18, y); ctx.stroke();
+                    }
+                }
+
+                // Sostenido (#)
+                if (noteData.sharp) {
+                    ctx.font = "22px Arial";
+                    ctx.fillStyle = "#000";
+                    ctx.fillText("♯", noteX - 22, noteY + 7);
+                }
+
+                // Dibujar cabeza de la nota
+                ctx.beginPath();
+                ctx.ellipse(noteX, noteY, 11, 8, -Math.PI / 8, 0, 2 * Math.PI);
+                
+                if (noteData.figure === "whole" || noteData.figure === "half") {
+                    ctx.fillStyle = "#fdf6e3"; // Hueca
+                    ctx.fill();
+                    ctx.lineWidth = 2;
+                    ctx.stroke();
+                } else {
+                    ctx.fillStyle = "#000"; // Rellena
+                    ctx.fill();
+                }
+
+                // Plica (Palo)
+                if (noteData.figure !== "whole") {
+                    ctx.beginPath();
+                    let stemDir = noteY < startY + (2 * spacing) ? 1 : -1; 
+                    let stemX = stemDir === 1 ? noteX - 10 : noteX + 10;
+                    ctx.moveTo(stemX, noteY);
+                    ctx.lineTo(stemX, noteY + (stemDir * 40));
+                    ctx.stroke();
+
+                    // Corchete
+                    if (noteData.figure === "eighth") {
+                        ctx.beginPath();
+                        ctx.moveTo(stemX, noteY + (stemDir * 40));
+                        ctx.quadraticCurveTo(stemX + 15, noteY + (stemDir * 25), stemX + 5, noteY + (stemDir * 10));
+                        ctx.stroke();
+                    }
+                }
+                
+                // Opcional: Escribir el nombre de la nota abajo
+                ctx.font = "14px Arial";
+                ctx.fillStyle = "#666";
+                ctx.fillText(noteNames[noteData.midi % 12], noteX - 5, startY + 110);
+            }
+        }
+    </script>
+</body>
+</html>
